@@ -57,6 +57,68 @@
 
 extern int vcam_ios_major(void);
 
+// -- Remote debug switches + trace ------------------------------------------
+// A tiny file next to the config, WamBamVCam/debug.flags, holds one integer that
+// is re-read every couple of seconds. Bit 0 (1) disables the movie-recording hook,
+// bit 1 (2) disables the microphone hook, bit 2 (4) turns on the trace log
+// WamBamVCam/trace.log. It lets a misbehaving hook be isolated on a live device
+// without a rebuild. Absent file == 0 == normal behaviour, nothing logged.
+#include <os/lock.h>
+#include <stdarg.h>
+#include <sys/stat.h>
+#import <pthread.h>
+
+static _Atomic uint32_t g_dbgFlags = 0;
+#define kVCamDbgNoVideoHook 1u
+#define kVCamDbgNoAudioHook 2u
+#define kVCamDbgTrace       4u
+
+static void vcam_refresh_debug_flags(void) {
+    @autoreleasepool {
+        NSString *p = [VCamLibraryDir() stringByAppendingPathComponent:@"debug.flags"];
+        NSString *s = [NSString stringWithContentsOfFile:p
+                                                encoding:NSUTF8StringEncoding error:nil];
+        uint32_t v = s ? (uint32_t)strtoul(s.UTF8String, NULL, 0) : 0;
+        atomic_store_explicit(&g_dbgFlags, v, memory_order_relaxed);
+    }
+}
+
+static inline uint32_t vcam_dbg(void) {
+    return atomic_load_explicit(&g_dbgFlags, memory_order_relaxed);
+}
+
+static uint64_t vcam_us_since(uint64_t t0) {
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return ((mach_absolute_time() - t0) * tb.numer / tb.denom) / 1000ull;
+}
+
+static void vcam_trace(const char *fmt, ...) {
+    if (!(vcam_dbg() & kVCamDbgTrace)) return;
+    static _Atomic uint32_t n = 0;
+    uint32_t i = atomic_fetch_add_explicit(&n, 1, memory_order_relaxed);
+    if (i > 600 && (i % 30) != 0) return;          // dense start, sparse after
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static const char *path = NULL;
+    char line[320];
+    va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
+    os_unfair_lock_lock(&lock);
+    if (!path) {
+        path = strdup([[VCamLibraryDir() stringByAppendingPathComponent:@"trace.log"]
+                          fileSystemRepresentation]);
+    }
+    FILE *f = fopen(path, "a");
+    if (f) {
+        if (ftell(f) < 400000) {
+            fprintf(f, "%.3f t%x %s\n", CFAbsoluteTimeGetCurrent(),
+                    (unsigned)pthread_mach_thread_np(pthread_self()), line);
+        }
+        fclose(f);
+        chmod(path, 0666);
+    }
+    os_unfair_lock_unlock(&lock);
+}
+
 // -- Natural-render tracking ----------------------------------------------
 // Mach time of the last time the real graph drove a remote sink. The frame
 // engine only pushes its own frames once this has gone stale, so a healthy
@@ -335,6 +397,8 @@ static inline void vcam_substitute(id self, SEL _cmd, CMSampleBufferRef sb,
     // and degraded to the real frame -- an exception escaping into the capture
     // graph would crash the daemon and take the host app with it.
     CMSampleBufferRef replacement = NULL;
+    uint64_t tBuild = mach_absolute_time();
+    BOOL traceOn = (vcam_dbg() & kVCamDbgTrace) != 0;
     @try {
         CVPixelBufferRef frame =
             [VCamFrameEngine.sharedEngine frameForSampleBuffer:sb
@@ -347,12 +411,35 @@ static inline void vcam_substitute(id self, SEL _cmd, CMSampleBufferRef sb,
         VCamLogE("substitute: %{public}@ -- passing the real frame", ex.reason);
         replacement = NULL;
     }
+    uint64_t buildUs = traceOn ? vcam_us_since(tBuild) : 0;
 
+    uint64_t tOrig = mach_absolute_time();
     if (replacement) {
         orig(self, _cmd, replacement, input);
+        if (traceOn) {
+            CVPixelBufferRef ib = CMSampleBufferGetImageBuffer(sb);
+            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+            vcam_trace("%s REPLACED in=%08x %zux%zu pts=%.3f build=%lluus down=%lluus",
+                       class_getName(object_getClass(self)),
+                       ib ? (unsigned)CVPixelBufferGetPixelFormatType(ib) : 0,
+                       ib ? CVPixelBufferGetWidth(ib) : 0,
+                       ib ? CVPixelBufferGetHeight(ib) : 0,
+                       CMTimeGetSeconds(pts),
+                       (unsigned long long)buildUs,
+                       (unsigned long long)vcam_us_since(tOrig));
+        }
         CFRelease(replacement);
         vcam_diag_note_replacement();
     } else {
+        if (traceOn) {
+            CVPixelBufferRef ib = CMSampleBufferGetImageBuffer(sb);
+            vcam_trace("%s PASSTHRU (no replacement) in=%08x %zux%zu build=%lluus",
+                       class_getName(object_getClass(self)),
+                       ib ? (unsigned)CVPixelBufferGetPixelFormatType(ib) : 0,
+                       ib ? CVPixelBufferGetWidth(ib) : 0,
+                       ib ? CVPixelBufferGetHeight(ib) : 0,
+                       (unsigned long long)buildUs);
+        }
         orig(self, _cmd, sb, input);
     }
 }
@@ -446,7 +533,10 @@ static void hook_stillScaler_render(id self, SEL _cmd, CMSampleBufferRef sb, id 
 // movie-file sink, which only sees already-compressed data.
 static void hook_videoComp_render(id self, SEL _cmd, CMSampleBufferRef sb, id in) {
     if (!orig_videoComp_render) return;
-    if (!vcam_advanced_hooks_on()) { orig_videoComp_render(self, _cmd, sb, in); return; }
+    if (!vcam_advanced_hooks_on() || (vcam_dbg() & kVCamDbgNoVideoHook)) {
+        orig_videoComp_render(self, _cmd, sb, in);
+        return;
+    }
     vcam_substitute(self, _cmd, sb, in, orig_videoComp_render,
                     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
 }
@@ -460,7 +550,8 @@ static void hook_videoComp_render(id self, SEL _cmd, CMSampleBufferRef sb, id in
 static void hook_audioConv_render(id self, SEL _cmd, CMSampleBufferRef sb, id in) {
     if (!orig_audioConv_render) return;
 
-    if (!vcam_advanced_hooks_on() || !vcam_should_replace()) {
+    if (!vcam_advanced_hooks_on() || (vcam_dbg() & kVCamDbgNoAudioHook) ||
+        !vcam_should_replace()) {
         orig_audioConv_render(self, _cmd, sb, in);
         return;
     }
@@ -479,6 +570,9 @@ static void hook_audioConv_render(id self, SEL _cmd, CMSampleBufferRef sb, id in
         replacement = NULL;
     }
 
+    vcam_trace("audioConv mode=%u muted=%u replacement=%s pts=%.3f", (unsigned)st.audioMode,
+               (unsigned)st.audioMuted, replacement ? "yes" : "no(real mic)",
+               CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb)));
     if (replacement) {
         orig_audioConv_render(self, _cmd, replacement, in);
         CFRelease(replacement);
@@ -752,6 +846,7 @@ static void vcam_dump_graph_classes(void) {
 static dispatch_source_t g_arbiterTimer = nil;
 
 static void vcam_arbiter_tick(void) {
+    vcam_refresh_debug_flags();
     static uint64_t lastSeen    = 0;
     static uint64_t lastHandled = 0;
     static int      quietTicks  = 0;
@@ -879,6 +974,7 @@ void vcam_install_hooks(void) {
 
     g_hooksAttempted = 0;
     g_hooksInstalled = 0;
+    vcam_refresh_debug_flags();
 
     @try {
         // The universal point first: it is both tier 1 and the arbiter's only
