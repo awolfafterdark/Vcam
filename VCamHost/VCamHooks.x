@@ -87,6 +87,12 @@ static inline uint32_t vcam_dbg(void) {
     return atomic_load_explicit(&g_dbgFlags, memory_order_relaxed);
 }
 
+// Bit 3 (8)  : leave the real frame's crop/zoom geometry attachments alone.
+// Bit 4 (16) : flip the direction of the landscape-buffer pre-rotation.
+// Bit 5 (32) : disable the pre-rotation altogether.
+#define kVCamDbgKeepGeometry 8u
+uint32_t vcam_debug_flags(void) { return vcam_dbg(); }
+
 static uint64_t vcam_us_since(uint64_t t0) {
     static mach_timebase_info_data_t tb;
     if (!tb.denom) mach_timebase_info(&tb);
@@ -308,6 +314,14 @@ static void vcam_trace_attachments(CMSampleBufferRef original) {
                 id v = d[k];
                 NSMutableString *line = [NSMutableString stringWithFormat:@"att[%s] %@ (%@)",
                     pass ? "noprop" : "prop", k, NSStringFromClass([v class])];
+                if ([v isKindOfClass:NSNumber.class]) {
+                    [line appendFormat:@" VAL=%@", v];
+                } else if ([v isKindOfClass:NSDictionary.class] &&
+                           [[NSString stringWithFormat:@"%@", k] containsString:@"Rect"]) {
+                    NSString *dv = [[v description] stringByReplacingOccurrencesOfString:@"\n"
+                                                                              withString:@" "];
+                    [line appendFormat:@" VAL=%@", dv];
+                }
                 if ([v isKindOfClass:NSDictionary.class]) {
                     for (id k2 in (NSDictionary *)v) {
                         NSString *name = [NSString stringWithFormat:@"%@", k2];
@@ -335,6 +349,39 @@ static void vcam_trace_attachments(CMSampleBufferRef original) {
                     vcam_trace("%.*s", 280, c + off);
                 }
             }
+        }
+    }
+}
+
+/// The real frame carries geometry describing how IT was cropped and zoomed out
+/// of the sensor (PrimaryCaptureRect, OverCaptureStitchedValidBufferRect, the zoom
+/// factors). Our substituted frame is already framed to fill its buffer, so a
+/// downstream node applying those crops again zooms and shifts our picture --
+/// the "photos are zoomed in and off-centre" bug. Rewrite them to "the whole
+/// buffer, no zoom", in whichever units (normalised or pixels) the original used.
+static void vcam_neutralise_geometry(CMSampleBufferRef out, CVPixelBufferRef px) {
+    if (vcam_dbg() & kVCamDbgKeepGeometry) return;
+    size_t w = CVPixelBufferGetWidth(px), h = CVPixelBufferGetHeight(px);
+    NSArray<NSString *> *rects = @[ @"PrimaryCaptureRect",
+                                    @"PrimaryCaptureRectBeforeCropping",
+                                    @"OverCaptureStitchedValidBufferRect" ];
+    for (NSString *key in rects) {
+        CMAttachmentMode mode = kCMAttachmentMode_ShouldPropagate;
+        CFTypeRef cur = CMGetAttachment(out, (__bridge CFStringRef)key, &mode);
+        if (!cur || CFGetTypeID(cur) != CFDictionaryGetTypeID()) continue;
+        NSDictionary *d = (__bridge NSDictionary *)cur;
+        double ow = [d[@"Width"] doubleValue], oh = [d[@"Height"] doubleValue];
+        BOOL normalised = (ow <= 1.0001 && oh <= 1.0001);
+        NSDictionary *full = normalised
+            ? @{ @"X": @0.0, @"Y": @0.0, @"Width": @1.0, @"Height": @1.0 }
+            : @{ @"X": @0.0, @"Y": @0.0, @"Width": @((double)w), @"Height": @((double)h) };
+        CMSetAttachment(out, (__bridge CFStringRef)key, (__bridge CFTypeRef)full, mode);
+    }
+    for (NSString *key in @[ @"TotalZoomFactor", @"UIZoomFactor" ]) {
+        CMAttachmentMode mode = kCMAttachmentMode_ShouldPropagate;
+        CFTypeRef cur = CMGetAttachment(out, (__bridge CFStringRef)key, &mode);
+        if (cur && CFGetTypeID(cur) == CFNumberGetTypeID()) {
+            CMSetAttachment(out, (__bridge CFStringRef)key, (__bridge CFTypeRef)@1.0, mode);
         }
     }
 }
@@ -428,6 +475,7 @@ static CMSampleBufferRef vcam_wrap(CMSampleBufferRef original,
             if (sd && dd) CFDictionaryApplyFunction(sd, vcam_copy_sample_attachment, dd);
         }
         if (vcam_dbg() & kVCamDbgTrace) vcam_trace_attachments(original);
+        vcam_neutralise_geometry(out, replacement);
     }
 
     return out;
@@ -584,6 +632,16 @@ static void hook_stillScaler_render(id self, SEL _cmd, CMSampleBufferRef sb, id 
 static void hook_videoComp_render(id self, SEL _cmd, CMSampleBufferRef sb, id in) {
     if (!orig_videoComp_render) return;
     if (!vcam_advanced_hooks_on() || (vcam_dbg() & kVCamDbgNoVideoHook)) {
+        orig_videoComp_render(self, _cmd, sb, in);
+        return;
+    }
+    // The compressor also receives marker / end-of-stream / format-change samples
+    // that carry no picture and often no valid timestamp. They are control flow,
+    // not frames: replacing one with a picture is what stalled the recording
+    // timer and wedged the pipeline. Only genuine frames are substituted.
+    if (!sb || !CMSampleBufferGetImageBuffer(sb) ||
+        !CMTIME_IS_VALID(CMSampleBufferGetPresentationTimeStamp(sb))) {
+        vcam_trace("BWVideoCompressorNode MARKER passthrough (no image/invalid pts)");
         orig_videoComp_render(self, _cmd, sb, in);
         return;
     }

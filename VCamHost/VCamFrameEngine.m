@@ -35,13 +35,18 @@ extern uint64_t vcam_last_natural_render(void);
 #define VCAM_FCC_LOSSLESS_420F 0x26386630u  // '&8f0'
 #define VCAM_FCC_LOSSY_420F    0x2D386630u  // '-8f0'
 
+// Remote debug switches (WamBamVCam/debug.flags), owned by VCamHooks.x.
+extern uint32_t vcam_debug_flags(void);
+
 static OSType vcam_uncompressed_sibling(OSType f) {
     switch ((uint32_t)f) {
         case VCAM_FCC_LOSSLESS_420V:
         case VCAM_FCC_LOSSY_420V:
+        case 0x5B387630u:   // '[8v0' -- what the movie-recording path hands the encoder
             return kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;   // '420v'
         case VCAM_FCC_LOSSLESS_420F:
         case VCAM_FCC_LOSSY_420F:
+        case 0x5B386630u:   // '[8f0' (full-range counterpart, same family)
             return kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;    // '420f'
         default:
             return f;   // already uncompressed, or something we do not synthesise
@@ -365,8 +370,35 @@ static const double kVCamStallThresholdSec = 2.0 / kVCamTargetFPS;
                                            pixelFormat:pixelFormat];
     if (!variant) { CVPixelBufferRelease(source); return NULL; }
 
+    // Sensor orientation. A camera sensor delivers LANDSCAPE buffers and the
+    // consumer rotates them upright afterwards (photo orientation metadata, the
+    // movie track's transform, an app's videoOrientation). Our media is usually a
+    // PORTRAIT clip; aspect-filling that into a landscape buffer keeps only a
+    // horizontal band of it -- zoomed, off-centre, and then turned on its side.
+    // So when the destination is landscape and the source portrait, pre-rotate the
+    // source the opposite way the consumer will rotate it back: back camera
+    // buffers are turned 90 degrees clockwise to display, front camera 90 counter-
+    // clockwise. debug.flags bit 4 (16) flips the direction, bit 5 (32) disables.
+    int autoRot = 0;
+    {
+        uint32_t dbg = vcam_debug_flags();
+        size_t sw = CVPixelBufferGetWidth(source), sh = CVPixelBufferGetHeight(source);
+        if (!(dbg & 32u) && width > height && sh > sw) {
+            VCamSharedState st;
+            vcam_shm_read(&st);
+            BOOL cw = (st.activeCameraPos == VCamCamPosFront);
+            if (dbg & 16u) cw = !cw;
+            autoRot = cw ? 90 : 270;   // VCamRotation90 = clockwise, 270 = counter-clockwise
+        }
+    }
+    if (autoRot) rotation = (VCamRotation)(((int)rotation + autoRot) % 360);
+
+    // Fold the orientation into the cache key so a camera flip never serves a
+    // buffer rendered for the other orientation.
+    uint64_t cacheGen = generation * 4u + (autoRot == 0 ? 0u : (autoRot == 90 ? 1u : 2u));
+
     // Fast path: this shape was already rendered from this source frame.
-    CVPixelBufferRef cached = [variant cachedBufferForGeneration:generation];
+    CVPixelBufferRef cached = [variant cachedBufferForGeneration:cacheGen];
     if (cached) {
         CVPixelBufferRelease(source);
         vcam_diag_note_cache_hit();
@@ -403,7 +435,7 @@ static const double kVCamStallThresholdSec = 2.0 / kVCamTargetFPS;
 
     if (!ok) { CVPixelBufferRelease(out); return NULL; }
 
-    [variant cacheBuffer:out generation:generation];
+    [variant cacheBuffer:out generation:cacheGen];
     vcam_diag_note_render();
     return out;   // caller releases
 }
