@@ -296,6 +296,7 @@
 @implementation VCamFloatingHUD {
     VCamHUDWindow *_window;
     BOOL           _suppressed;
+    int            _sceneRetries;
 }
 
 + (instancetype)shared {
@@ -335,6 +336,15 @@
         CGRect frame = CGRectMake(x, y, 88, 115);   // -refresh grows it for mic mode
 
         UIWindowScene *s = [self resolveScene:scene];
+        // Right after a respring SpringBoard's window scene may not be connected
+        // yet; a scene-less window is invisible on modern iOS. Retry for a while
+        // rather than creating a window that can never be seen.
+        if (!s && !scene && _sceneRetries < 20) {
+            _sceneRetries++;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ [self presentInScene:nil]; });
+            return;
+        }
         if (s) {
             _window = [[VCamHUDWindow alloc] initWithWindowScene:s];
             _window.frame = frame;

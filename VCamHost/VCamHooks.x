@@ -153,33 +153,97 @@ static inline BOOL vcam_advanced_hooks_on(void) {
 // =========================================================================
 //  Replacement sample buffer
 // =========================================================================
-/// Wraps our pixel buffer in a sample buffer that inherits ONLY the original's
-/// timing and a format description matching our pixels. It deliberately carries
-/// across none of the real frame's per-sample attachments.
-///
-/// WHY SO LITTLE -- the "some apps crash on camera open" bug:
-///   A live camera sample buffer, especially from the front camera with effects
-///   (TikTok, Snapchat, portrait/FaceTime), carries attachments that point at or
-///   assert consistency with the frame they rode in on: depth/disparity maps,
-///   the portrait-effects matte, face-detection and smart-style metadata, the
-///   per-frame camera-intrinsic matrix, and private capture keys. Copy those
-///   onto a DIFFERENT image buffer and the first downstream node or app that
-///   dereferences one -- stabilisation (BWVISNode), a depth consumer, an
-///   effects renderer -- faults, which takes cameracaptured down and the app
-///   with it (AVErrorMediaServicesWereReset). Apps that attach no companion
-///   data survive, which is exactly the "some apps crash, some don't" pattern.
-///   A frame with none of that metadata still displays and records perfectly;
-///   it just will not drive effects that track the real scene -- the correct
-///   trade for a virtual camera, and far better than a crash.
-///
-/// Timing is inherited because AVFoundation asserts on CMTime monotonicity. The
-/// format description is reused from the original when it already matches our
-/// buffer (keeping its clean-aperture / colour extensions, which are safe), and
-/// otherwise derived and given only the safe geometry extensions above.
+// -- Attachment carry-over -------------------------------------------------
+// The capture graph hangs its per-frame metadata dictionary on the sample buffer
+// as an attachment, and nodes DOWNSTREAM of our substitution read and WRITE it.
+// BWVISNode (video stabilisation / digital zoom -- the node every BACK camera
+// path runs through, the front camera mostly does not) does
+// CFDictionarySetValue() into it unconditionally. Strip it and that call gets a
+// NULL dictionary and cameracaptured dies with SIGSEGV at address 0 (crash log:
+// -[BWVISNode _addVISDigitalZoomToMetadata:sampleBuffer:forReprocessing:] ->
+// CFDictionarySetValue -> CF_IS_OBJC). That is the "front camera works, flip to
+// back and the app crashes" bug.
+//
+// So the substituted frame carries the real frame's metadata -- but never a
+// companion IMAGE (depth / disparity / matte, i.e. anything that is itself a
+// pixel buffer or sample buffer), because that would point at a buffer that is
+// not ours. Dictionaries are copied so downstream mutation cannot alias the
+// original frame's.
+static BOOL vcam_value_is_companion(CFTypeRef v, int depth) {
+    if (!v) return NO;
+    CFTypeID t = CFGetTypeID(v);
+    if (t == CVPixelBufferGetTypeID() || t == CMSampleBufferGetTypeID()) return YES;
+    if (depth >= 3) return NO;
+    if (t == CFDictionaryGetTypeID()) {
+        CFIndex n = CFDictionaryGetCount((CFDictionaryRef)v);
+        if (n <= 0 || n > 256) return NO;
+        const void **vals = (const void **)malloc((size_t)n * sizeof(void *));
+        if (!vals) return NO;
+        CFDictionaryGetKeysAndValues((CFDictionaryRef)v, NULL, vals);
+        BOOL hit = NO;
+        for (CFIndex i = 0; i < n && !hit; i++) hit = vcam_value_is_companion(vals[i], depth + 1);
+        free(vals);
+        return hit;
+    }
+    if (t == CFArrayGetTypeID()) {
+        CFIndex n = CFArrayGetCount((CFArrayRef)v);
+        for (CFIndex i = 0; i < n && i < 256; i++) {
+            if (vcam_value_is_companion(CFArrayGetValueAtIndex((CFArrayRef)v, i), depth + 1))
+                return YES;
+        }
+    }
+    return NO;
+}
+
+/// Returns a +1 copy of `v` that is safe to hand to a downstream node that may
+/// mutate it. Dictionaries become mutable copies; everything else is retained.
+static CFTypeRef vcam_copy_value(CFTypeRef v) {
+    if (CFGetTypeID(v) == CFDictionaryGetTypeID()) {
+        CFTypeRef deep = CFPropertyListCreateDeepCopy(kCFAllocatorDefault, v,
+                                                      kCFPropertyListMutableContainers);
+        if (deep) return deep;
+        return CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, (CFDictionaryRef)v);
+    }
+    return CFRetain(v);
+}
+
+typedef struct { CMSampleBufferRef out; CMAttachmentMode mode; } VCamBufAttCtx;
+
+static void vcam_copy_buffer_attachment(const void *key, const void *value, void *ctx) {
+    VCamBufAttCtx *c = (VCamBufAttCtx *)ctx;
+    if (!key || !value || !c || !c->out) return;
+    if (vcam_value_is_companion(value, 0)) return;
+    CFTypeRef copy = vcam_copy_value(value);
+    if (!copy) return;
+    CMSetAttachment(c->out, (CFStringRef)key, copy, c->mode);
+    CFRelease(copy);
+}
+
+static void vcam_copy_sample_attachment(const void *key, const void *value, void *ctx) {
+    if (!key || !value || !ctx) return;
+    if (vcam_value_is_companion(value, 0)) return;
+    CFTypeRef copy = vcam_copy_value(value);
+    if (!copy) return;
+    CFDictionarySetValue((CFMutableDictionaryRef)ctx, key, copy);
+    CFRelease(copy);
+}
+
+/// Wraps our pixel buffer in a sample buffer that inherits the original's timing
+/// (AVFoundation asserts on CMTime monotonicity), a format description matching
+/// our pixels, and the original's metadata attachments (see above) minus any
+/// companion image buffers.
 static CMSampleBufferRef vcam_wrap(CMSampleBufferRef original,
                                     CVPixelBufferRef replacement)
                                     CF_RETURNS_RETAINED {
     if (!replacement) return NULL;
+
+    // Colour primaries / transfer function / YCbCr matrix etc., so our pixels
+    // describe themselves correctly and the original format description matches.
+    CVImageBufferRef origImage =
+        original ? CMSampleBufferGetImageBuffer(original) : NULL;
+    if (origImage) {
+        CVBufferPropagateAttachments((CVBufferRef)origImage, (CVBufferRef)replacement);
+    }
 
     CMFormatDescriptionRef fmt = NULL;
 
@@ -231,6 +295,27 @@ static CMSampleBufferRef vcam_wrap(CMSampleBufferRef original,
     if (err != noErr || !out) {
         VCamLogE("wrap: CMSampleBufferCreateReadyWithImageBuffer err=%d", (int)err);
         return NULL;
+    }
+
+    if (original) {
+        // Buffer-level attachments: where the capture graph's metadata dictionary lives.
+        VCamBufAttCtx ctx = { out, kCMAttachmentMode_ShouldPropagate };
+        CFDictionaryRef prop = CMCopyDictionaryOfAttachments(
+            kCFAllocatorDefault, original, kCMAttachmentMode_ShouldPropagate);
+        if (prop) { CFDictionaryApplyFunction(prop, vcam_copy_buffer_attachment, &ctx); CFRelease(prop); }
+        ctx.mode = kCMAttachmentMode_ShouldNotPropagate;
+        CFDictionaryRef nonprop = CMCopyDictionaryOfAttachments(
+            kCFAllocatorDefault, original, kCMAttachmentMode_ShouldNotPropagate);
+        if (nonprop) { CFDictionaryApplyFunction(nonprop, vcam_copy_buffer_attachment, &ctx); CFRelease(nonprop); }
+
+        // Per-sample attachments (orientation, exposure, etc).
+        CFArrayRef srcAtt = CMSampleBufferGetSampleAttachmentsArray(original, false);
+        CFArrayRef dstAtt = CMSampleBufferGetSampleAttachmentsArray(out, true);
+        if (srcAtt && dstAtt && CFArrayGetCount(srcAtt) > 0 && CFArrayGetCount(dstAtt) > 0) {
+            CFDictionaryRef sd = (CFDictionaryRef)CFArrayGetValueAtIndex(srcAtt, 0);
+            CFMutableDictionaryRef dd = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(dstAtt, 0);
+            if (sd && dd) CFDictionaryApplyFunction(sd, vcam_copy_sample_attachment, dd);
+        }
     }
 
     return out;
