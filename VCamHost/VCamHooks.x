@@ -90,7 +90,10 @@ static inline uint32_t vcam_dbg(void) {
 // Bit 3 (8)  : leave the real frame's crop/zoom geometry attachments alone.
 // Bit 4 (16) : flip the direction of the landscape-buffer pre-rotation.
 // Bit 5 (32) : disable the pre-rotation altogether.
+// Bit 6 (64) : switch off the engine's synthetic 30Hz drive (frames it pushes of
+//              its own when the real graph goes quiet, e.g. during a camera flip).
 #define kVCamDbgKeepGeometry 8u
+#define kVCamDbgNoDrive      64u
 uint32_t vcam_debug_flags(void) { return vcam_dbg(); }
 
 static uint64_t vcam_us_since(uint64_t t0) {
@@ -386,6 +389,154 @@ static void vcam_neutralise_geometry(CMSampleBufferRef out, CVPixelBufferRef px)
     }
 }
 
+// -- Template for synthetic frames ------------------------------------------------
+// The engine's 30Hz drive (VCamFrameEngine -driveRemoteSinks) pushes frames of its
+// own when the real graph stops pulling -- above all at a front/back camera flip,
+// when the old stream has ended and the new one has not started. Those frames used
+// to be built bare: no capture metadata, no per-sample attachments, no colour tags.
+// A real camera frame always carries all of them, and apps rely on that: TikTok
+// copies the frame's attachment dictionary and CFRelease()s the result without a
+// NULL check, so the first bare frame after the flip killed the app with
+//   "*** CFRelease() called with NULL ***"   (EXC_BREAKPOINT inside CoreFoundation)
+// -- the "front camera works, flip it and the app crashes" bug.
+//
+// So we remember what the last REAL frame carried (snapshotted about once a second,
+// taken from our own finished replacement, so the geometry is already neutralised
+// and no companion images are in it) and stamp the same set onto every synthetic
+// frame. Until a real frame has been seen there is no template, and nothing is
+// driven: a bare frame is worse than no frame.
+static os_unfair_lock          g_tmplLock    = OS_UNFAIR_LOCK_INIT;
+static CFMutableDictionaryRef  g_tmplProp    = NULL;   // buffer-level, ShouldPropagate
+static CFMutableDictionaryRef  g_tmplNonProp = NULL;   // buffer-level, ShouldNotPropagate
+static CFMutableDictionaryRef  g_tmplSample  = NULL;   // per-sample attachment dictionary
+static CFMutableDictionaryRef  g_tmplImage   = NULL;   // pixel-buffer colour tags etc.
+
+// Only frames headed for a third-party app's remote queue shape the template: the
+// preview, still and recording sinks use other sizes and formats, and a synthetic
+// frame must look like what that app was actually receiving.
+static __thread BOOL t_inRemoteQueueCall = NO;
+static size_t  g_tmplW = 0, g_tmplH = 0;
+static OSType  g_tmplPixFmt = 0;
+
+static CFMutableDictionaryRef vcam_snapshot_dict(CFDictionaryRef src) {
+    if (!src) return NULL;
+    CFMutableDictionaryRef d = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (d) CFDictionaryApplyFunction(src, vcam_copy_sample_attachment, d);
+    return d;
+}
+
+static void vcam_template_capture(CMSampleBufferRef out, CVPixelBufferRef px) {
+    if (!t_inRemoteQueueCall) return;
+    static _Atomic uint64_t lastMs = 0;
+    uint64_t nowMs = (uint64_t)(CFAbsoluteTimeGetCurrent() * 1000.0);
+    if (g_tmplProp && nowMs - atomic_load_explicit(&lastMs, memory_order_relaxed) < 1000) return;
+    atomic_store_explicit(&lastMs, nowMs, memory_order_relaxed);
+
+    CFMutableDictionaryRef prop = NULL, non = NULL, samp = NULL, img = NULL;
+    CFDictionaryRef d = CMCopyDictionaryOfAttachments(kCFAllocatorDefault, out,
+                                                      kCMAttachmentMode_ShouldPropagate);
+    if (d) { prop = vcam_snapshot_dict(d); CFRelease(d); }
+    d = CMCopyDictionaryOfAttachments(kCFAllocatorDefault, out,
+                                      kCMAttachmentMode_ShouldNotPropagate);
+    if (d) { non = vcam_snapshot_dict(d); CFRelease(d); }
+    CFArrayRef sa = CMSampleBufferGetSampleAttachmentsArray(out, false);
+    if (sa && CFArrayGetCount(sa) > 0) {
+        CFDictionaryRef sd = (CFDictionaryRef)CFArrayGetValueAtIndex(sa, 0);
+        if (sd) samp = vcam_snapshot_dict(sd);
+    }
+    d = CVBufferCopyAttachments((CVBufferRef)px, kCVAttachmentMode_ShouldPropagate);
+    if (d) { img = vcam_snapshot_dict(d); CFRelease(d); }
+
+    // A snapshot of "nothing" is still a valid template (the real frames carried
+    // nothing either), but it must exist for the drive to be allowed.
+    if (!prop) prop = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+    os_unfair_lock_lock(&g_tmplLock);
+    CFMutableDictionaryRef o1 = g_tmplProp, o2 = g_tmplNonProp, o3 = g_tmplSample, o4 = g_tmplImage;
+    g_tmplProp = prop; g_tmplNonProp = non; g_tmplSample = samp; g_tmplImage = img;
+    g_tmplW = CVPixelBufferGetWidth(px);
+    g_tmplH = CVPixelBufferGetHeight(px);
+    g_tmplPixFmt = CVPixelBufferGetPixelFormatType(px);
+    os_unfair_lock_unlock(&g_tmplLock);
+    if (o1) CFRelease(o1);
+    if (o2) CFRelease(o2);
+    if (o3) CFRelease(o3);
+    if (o4) CFRelease(o4);
+}
+
+/// Whether the engine may push synthetic frames right now: a real frame has been
+/// seen (so there is a template to copy) and the drive is not switched off.
+BOOL vcam_drive_allowed(void) {
+    if (vcam_dbg() & kVCamDbgNoDrive) return NO;
+    os_unfair_lock_lock(&g_tmplLock);
+    BOOL have = (g_tmplProp != NULL);
+    os_unfair_lock_unlock(&g_tmplLock);
+    return have;
+}
+
+/// Size and pixel format of the last frame delivered to a third-party app's queue,
+/// so a synthetic frame matches what the app was receiving. NO when none seen.
+BOOL vcam_template_shape(size_t *w, size_t *h, OSType *fmt) {
+    os_unfair_lock_lock(&g_tmplLock);
+    BOOL ok = (g_tmplProp != NULL && g_tmplW > 0 && g_tmplH > 0);
+    if (ok) { if (w) *w = g_tmplW; if (h) *h = g_tmplH; if (fmt) *fmt = g_tmplPixFmt; }
+    os_unfair_lock_unlock(&g_tmplLock);
+    return ok;
+}
+
+/// Wraps `frame` (the engine's own picture, with no real frame to copy from) in a
+/// sample buffer that carries the same metadata a real camera frame does. Returns
+/// +1, or NULL when no template exists yet or the drive is switched off.
+CMSampleBufferRef vcam_make_driven_sample(CVPixelBufferRef frame, CMTime pts, CMTime dur)
+                                          CF_RETURNS_RETAINED {
+    if (!frame || (vcam_dbg() & kVCamDbgNoDrive)) return NULL;
+
+    CMSampleBufferRef out = NULL;
+    os_unfair_lock_lock(&g_tmplLock);
+    if (g_tmplProp) {
+        if (g_tmplImage && CFDictionaryGetCount(g_tmplImage) > 0) {
+            CVBufferSetAttachments((CVBufferRef)frame, g_tmplImage,
+                                   kCVAttachmentMode_ShouldPropagate);
+        }
+        CMVideoFormatDescriptionRef fmt = NULL;
+        if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, frame,
+                                                         &fmt) == noErr && fmt) {
+            CMSampleTimingInfo timing = {
+                .duration              = dur,
+                .presentationTimeStamp = pts,
+                .decodeTimeStamp       = kCMTimeInvalid,
+            };
+            if (CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, frame, fmt,
+                                                         &timing, &out) != noErr) {
+                out = NULL;
+            }
+            CFRelease(fmt);
+        }
+        if (out) {
+            VCamBufAttCtx ctx = { out, kCMAttachmentMode_ShouldPropagate };
+            CFDictionaryApplyFunction(g_tmplProp, vcam_copy_buffer_attachment, &ctx);
+            if (g_tmplNonProp) {
+                ctx.mode = kCMAttachmentMode_ShouldNotPropagate;
+                CFDictionaryApplyFunction(g_tmplNonProp, vcam_copy_buffer_attachment, &ctx);
+            }
+            if (g_tmplSample && CFDictionaryGetCount(g_tmplSample) > 0) {
+                CFArrayRef dstAtt = CMSampleBufferGetSampleAttachmentsArray(out, true);
+                if (dstAtt && CFArrayGetCount(dstAtt) > 0) {
+                    CFMutableDictionaryRef dd =
+                        (CFMutableDictionaryRef)CFArrayGetValueAtIndex(dstAtt, 0);
+                    if (dd) CFDictionaryApplyFunction(g_tmplSample, vcam_copy_sample_attachment, dd);
+                }
+            }
+            // Pixel-unit crop rects in the template describe the REAL frame's size.
+            vcam_neutralise_geometry(out, frame);
+        }
+    }
+    os_unfair_lock_unlock(&g_tmplLock);
+    return out;
+}
+
 /// Wraps our pixel buffer in a sample buffer that inherits the original's timing
 /// (AVFoundation asserts on CMTime monotonicity), a format description matching
 /// our pixels, and the original's metadata attachments (see above) minus any
@@ -476,6 +627,7 @@ static CMSampleBufferRef vcam_wrap(CMSampleBufferRef original,
         }
         if (vcam_dbg() & kVCamDbgTrace) vcam_trace_attachments(original);
         vcam_neutralise_geometry(out, replacement);
+        vcam_template_capture(out, replacement);   // what a synthetic frame must carry
     }
 
     return out;
@@ -600,8 +752,10 @@ static void hook_remoteQueue_render(id self, SEL _cmd, CMSampleBufferRef sb, id 
     // the way instead of doubling every frame.
     vcam_note_natural_render();
 
+    t_inRemoteQueueCall = YES;   // lets vcam_wrap record the template for synthetic frames
     vcam_substitute(self, _cmd, sb, in, orig_remoteQueue_render,
                     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    t_inRemoteQueueCall = NO;
 }
 
 static void hook_photoEncoder_render(id self, SEL _cmd, CMSampleBufferRef sb, id in) {

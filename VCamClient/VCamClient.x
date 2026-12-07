@@ -83,11 +83,16 @@ static void vcam_clog(const char *fmt, ...) {
 }
 
 static void vcam_crash_sig(int sig, siginfo_t *info, void *ctx) {
+    // A crash-reporting SDK that handles a trap and returns makes the CPU re-execute
+    // the same instruction, so the same signal can arrive thousands of times a
+    // second. Log the first few only.
+    static volatile int hits = 0;
     char hdr[200];
     int n = snprintf(hdr, sizeof hdr, "%.3f pid%d %s *** FATAL SIGNAL %d addr=%p\n",
                      CFAbsoluteTimeGetCurrent(), (int)getpid(), g_bidC, sig,
                      info ? info->si_addr : NULL);
-    if (g_clientLogFD >= 0 && n > 0) {
+    if (g_clientLogFD >= 0 && n > 0 && ++hits <= 4 &&
+        g_clientLogBytes < 3u * 1024u * 1024u) {
         (void)write(g_clientLogFD, hdr, (size_t)n);
         void *frames[64];
         int c = backtrace(frames, 64);
@@ -212,6 +217,15 @@ static void vcam_start_heartbeat(void) {
 /// when the trace bit (4) is set. Called at load and from every session hook, so
 /// flipping the flag takes effect without relaunching the app.
 static void vcam_client_refresh_log(void) {
+    // This dylib is loaded into daemons and extensions as well; only real apps
+    // (bundle path ends in .app) ever get the logger.
+    static BOOL isApp, checked;
+    if (!checked) {
+        isApp = [NSBundle.mainBundle.bundlePath hasSuffix:@".app"];
+        checked = YES;
+    }
+    if (!isApp) return;
+
     static double lastCheck = 0;
     double now = CFAbsoluteTimeGetCurrent();
     if (now - lastCheck < 1.0) return;

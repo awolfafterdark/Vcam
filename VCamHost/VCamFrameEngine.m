@@ -15,6 +15,9 @@
 // Implemented in VCamHooks.x
 extern void     vcam_push_to_remote_sink(id node, CMSampleBufferRef sb, id input);
 extern uint64_t vcam_last_natural_render(void);
+extern BOOL     vcam_drive_allowed(void);
+extern BOOL     vcam_template_shape(size_t *w, size_t *h, OSType *fmt);
+extern CMSampleBufferRef vcam_make_driven_sample(CVPixelBufferRef frame, CMTime pts, CMTime dur);
 
 // iOS 15+ delivers IOSurface-compressed frames in the capture graph by default
 // (WWDC21 "lossless"/"lossy" formats), and on iOS 18/26 these reach the sinks of
@@ -777,36 +780,40 @@ static const double kVCamStallThresholdSec = 2.0 / kVCamTargetFPS;
         }
     }
 
+    // No real frame seen yet (nothing to copy metadata from), or the drive is
+    // switched off in debug.flags: stay quiet rather than push a bare frame.
+    if (!vcam_drive_allowed()) return;
+
     // Without a real sample buffer to copy a shape from, the sensor geometry in
     // 420v is the best available guess -- this path exists precisely because
     // the graph is not delivering anything to measure.
-    CVPixelBufferRef frame =
-        [self frameForWidth:(size_t)_sensorSize.width
-                     height:(size_t)_sensorSize.height
-                pixelFormat:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange];
+    // Best guess is the shape the app was last receiving (the template recorded by
+    // the remote-queue hook); only with none known does the sensor geometry stand in.
+    size_t fw = (size_t)_sensorSize.width, fh = (size_t)_sensorSize.height;
+    OSType ff = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    size_t tw = 0, th = 0;
+    OSType tf = 0;
+    BOOL haveShape = vcam_template_shape(&tw, &th, &tf);
+    if (haveShape) { fw = tw; fh = th; ff = tf; }
+    CVPixelBufferRef frame = [self frameForWidth:fw height:fh pixelFormat:ff];
+    if (!frame && haveShape) {
+        frame = [self frameForWidth:(size_t)_sensorSize.width
+                             height:(size_t)_sensorSize.height
+                        pixelFormat:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange];
+    }
     if (!frame) return;
 
-    CMVideoFormatDescriptionRef fmt = NULL;
-    if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault,
-                                                      frame, &fmt) != noErr || !fmt) {
-        CVPixelBufferRelease(frame);
-        return;
-    }
-
-    // Host-clock timestamps keep the stream strictly monotonic across loops.
-    CMSampleTimingInfo timing = {
-        .duration              = CMTimeMake(1, kVCamTargetFPS),
-        .presentationTimeStamp = CMClockGetTime(CMClockGetHostTimeClock()),
-        .decodeTimeStamp       = kCMTimeInvalid,
-    };
-
-    CMSampleBufferRef sb = NULL;
-    OSStatus err = CMSampleBufferCreateReadyWithImageBuffer(
-                       kCFAllocatorDefault, frame, fmt, &timing, &sb);
-    CFRelease(fmt);
+    // Host-clock timestamps keep the stream strictly monotonic across loops. The
+    // sample is stamped with the metadata (capture dictionary, per-sample
+    // attachments, colour tags) of the last REAL frame: a bare frame makes apps such
+    // as TikTok CFRelease(NULL) and die at a camera flip. With no real frame seen
+    // yet, or the drive switched off in debug.flags, there is nothing safe to push.
+    CMSampleBufferRef sb = vcam_make_driven_sample(frame,
+                               CMClockGetTime(CMClockGetHostTimeClock()),
+                               CMTimeMake(1, kVCamTargetFPS));
     CVPixelBufferRelease(frame);
 
-    if (err != noErr || !sb) return;
+    if (!sb) return;
 
     for (VCamSinkRef *ref in sinks) {
         id node  = ref.node;
