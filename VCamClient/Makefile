@@ -12,12 +12,13 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = WBFCVCamClient
 
 WBFCVCamClient_FILES      = VCamClient.x \
+                             VCamClientAudio.m \
                              ../Shared/VCamSharedState.c \
                              ../Shared/VCamPaths.m \
                              ../Shared/VCamDiagnostics.c \
                              ../Shared/VCamConfig.m
 
-WBFCVCamClient_FRAMEWORKS = Foundation AVFoundation UIKit CoreGraphics
+WBFCVCamClient_FRAMEWORKS = Foundation AVFoundation UIKit CoreGraphics AudioToolbox CoreMedia
 WBFCVCamClient_CFLAGS     = -fobjc-arc -I$(THEOS_PROJECT_DIR)/../Shared
 WBFCVCamClient_LDFLAGS    = -undefined dynamic_lookup
 WBFCVCamClient_INSTALL_PATH = /Library/MobileSubstrate/DynamicLibraries

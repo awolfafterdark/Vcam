@@ -41,6 +41,11 @@
 #include <mach/mach.h>
 #include <dlfcn.h>
 
+// VCamClientAudio.m -- replaces the microphone inside apps that capture audio with
+// their own AudioUnit / AudioQueue / AVAudioEngine instead of an AVCaptureSession.
+void vcam_client_audio_install(void);
+void vcam_client_audio_reload(void);
+
 // -- Client-side crash / lifecycle log -----------------------------------------
 // When an app dies after we hooked it, the system crash report is often missing
 // (ReportCrash is memory-limited and gets jetsam-killed on big apps such as
@@ -65,7 +70,8 @@ static uint32_t vcam_footprint_mb(void) {
     return (uint32_t)(info.phys_footprint >> 20);
 }
 
-static void vcam_clog(const char *fmt, ...) {
+// Not static: VCamClientAudio.m logs through it as well.
+void vcam_clog(const char *fmt, ...) {
     if (g_clientLogFD < 0 || g_clientLogBytes > 3u * 1024u * 1024u) return;
     char line[700];
     int n = snprintf(line, sizeof line, "%.3f pid%d %s mem=%uMB ",
@@ -382,11 +388,15 @@ static void vcam_client_hide_hud(void) { /* disabled: see note above */ }
         strlcpy(g_bidC, vcam_own_bundle_id().UTF8String ?: "?", sizeof g_bidC);
         vcam_client_refresh_log();   // opt-in diagnostics (debug.flags trace bit)
 
+        // In-app microphone replacement (real apps only; gated inside).
+        vcam_client_audio_install();
+
         // Keep the verdict current, and the HUD in step, if the user flips
         // settings while the app sits in the foreground.
         vcam_notify_observe(kVCamNotifyConfigChanged,
                             dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             vcam_publish_client_verdict();
+            vcam_client_audio_reload();   // new audio mode / source / per-app verdict
         });
 
         %init;
