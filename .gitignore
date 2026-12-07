@@ -1,0 +1,22 @@
+# Theos build output
+.theos/
+packages/
+dist/
+obj/
+*.deb
+*.ipa
+
+# macOS
+.DS_Store
+
+# Editors
+*.swp
+*~
+.vscode/
+.idea/
+
+# Logs
+*.log
+
+# syntax-check harness output
+.syntax-check/
