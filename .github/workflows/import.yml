@@ -1,0 +1,41 @@
+name: Import source
+
+# One-shot: pulls a source archive from a URL and commits it to main.
+# Workflow files are stripped from the archive (the workflow token may not
+# write them); they are committed separately.
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Source .tar.gz URL
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch, verify, commit
+        env:
+          SRC_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          curl -sSL --fail -o /tmp/src.tar.gz "$SRC_URL"
+          ls -l /tmp/src.tar.gz
+          tar -tzf /tmp/src.tar.gz > /tmp/list.txt
+          echo "files in archive: $(grep -vc '/$' /tmp/list.txt)"
+          mkdir -p /tmp/src
+          tar -xzf /tmp/src.tar.gz -C /tmp/src
+          rm -rf /tmp/src/.github/workflows
+          cp -a /tmp/src/. ./
+          git config user.name "awolfafterdark"
+          git config user.email "awolfafterdark@users.noreply.github.com"
+          git add -A
+          git status --short | head -100
+          git commit -q -m "Import Wam Bam VCam source (be9c343)"
+          git push
+          git log --oneline -3
