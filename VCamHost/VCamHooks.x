@@ -803,6 +803,24 @@ static void vcam_arbiter_tick(void) {
     // we do not know is a real way to crash a host app, and a silent
     // pass-through is strictly better than that. Discovery remains available for
     // a deliberate, opt-in future use, not as an automatic fallback.
+    //
+    // BUT never leave tier 0 while any sink hook is installed. "Frames seen, none
+    // substituted" is the NORMAL state whenever the camera is running without a
+    // preview/record sink attached yet (warming up, switching photo<->video,
+    // flipping cameras). Escalating then switched the daemon to emit-level
+    // substitution for the rest of its life, which rewrites every node's output
+    // with one fixed shape and breaks the shutter and record buttons outright.
+    // Tier 1 is only for the case where no sink selector could be hooked at all,
+    // and install already picks it then.
+    const uint32_t kSinkBits = kVCamHookImageQueue | kVCamHookRemoteQueue |
+                               kVCamHookPhotoEncoder | kVCamHookStillImage |
+                               kVCamHookStillScaler | kVCamHookVideoComp;
+    if (g_hooksInstalled & kSinkBits) {
+        VCamLogI("arbiter: %llu frames seen, none handled -- sink hooks are "
+                 "installed, staying on tier 0", (unsigned long long)seenDelta);
+        return;
+    }
+
     switch ((VCamTier)atomic_load_explicit(&g_activeTier, memory_order_relaxed)) {
         case VCamTierSinkHooks:
             if (orig_emitSampleBuffer) {
@@ -930,6 +948,9 @@ void vcam_install_hooks(void) {
     }
 
     vcam_diag_set_hooks(g_hooksAttempted, g_hooksInstalled);
+    // vcam_set_tier only publishes on a CHANGE, so a fresh daemon starting at tier 0
+    // would leave the previous daemon's tier sitting in the shared region.
+    vcam_diag_set_active_tier((uint32_t)atomic_load(&g_activeTier));
 
     // Record the graph so the recording node can be identified from the app.
     @try { vcam_dump_graph_classes(); }
