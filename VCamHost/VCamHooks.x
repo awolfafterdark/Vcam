@@ -97,7 +97,7 @@ static void vcam_trace(const char *fmt, ...) {
     if (!(vcam_dbg() & kVCamDbgTrace)) return;
     static _Atomic uint32_t n = 0;
     uint32_t i = atomic_fetch_add_explicit(&n, 1, memory_order_relaxed);
-    if (i > 600 && (i % 30) != 0) return;          // dense start, sparse after
+    if (i > 2500 && (i % 30) != 0) return;         // dense start, sparse after
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     static const char *path = NULL;
     char line[320];
@@ -109,7 +109,7 @@ static void vcam_trace(const char *fmt, ...) {
     }
     FILE *f = fopen(path, "a");
     if (f) {
-        if (ftell(f) < 400000) {
+        if (ftell(f) < 600000) {
             fprintf(f, "%.3f t%x %s\n", CFAbsoluteTimeGetCurrent(),
                     (unsigned)pthread_mach_thread_np(pthread_self()), line);
         }
@@ -290,6 +290,55 @@ static void vcam_copy_sample_attachment(const void *key, const void *value, void
     CFRelease(copy);
 }
 
+/// Trace-only: lists the metadata the real frame carried -- key names, plus the
+/// values of anything that looks like a crop / zoom / scale -- so a geometry bug
+/// (our already-framed picture being cropped or zoomed AGAIN downstream) can be
+/// pinned to the exact key. A few frames at the start, then rarely.
+static void vcam_trace_attachments(CMSampleBufferRef original) {
+    static _Atomic uint32_t n = 0;
+    uint32_t i = atomic_fetch_add_explicit(&n, 1, memory_order_relaxed);
+    if (i > 4 && (i % 400) != 0) return;
+    @autoreleasepool {
+        for (int pass = 0; pass < 2; pass++) {
+            CMAttachmentMode mode = pass ? kCMAttachmentMode_ShouldNotPropagate
+                                         : kCMAttachmentMode_ShouldPropagate;
+            NSDictionary *d = (__bridge_transfer NSDictionary *)
+                CMCopyDictionaryOfAttachments(kCFAllocatorDefault, original, mode);
+            for (id k in d) {
+                id v = d[k];
+                NSMutableString *line = [NSMutableString stringWithFormat:@"att[%s] %@ (%@)",
+                    pass ? "noprop" : "prop", k, NSStringFromClass([v class])];
+                if ([v isKindOfClass:NSDictionary.class]) {
+                    for (id k2 in (NSDictionary *)v) {
+                        NSString *name = [NSString stringWithFormat:@"%@", k2];
+                        BOOL geo = [name rangeOfString:@"Crop" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                                   [name rangeOfString:@"Zoom" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                                   [name rangeOfString:@"Rect" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                                   [name rangeOfString:@"Scale" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                                   [name rangeOfString:@"ROI" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                                   [name rangeOfString:@"Region" options:NSCaseInsensitiveSearch].location != NSNotFound;
+                        if (geo) {
+                            NSString *val = [[NSString stringWithFormat:@"%@", ((NSDictionary *)v)[k2]]
+                                             stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+                            if (val.length > 90) val = [val substringToIndex:90];
+                            [line appendFormat:@" {%@=%@}", name, val];
+                        } else {
+                            [line appendFormat:@" %@", name];
+                        }
+                        if (line.length > 1500) break;
+                    }
+                }
+                // vcam_trace's buffer is 320 bytes; emit in slices.
+                const char *c = line.UTF8String;
+                size_t len = strlen(c);
+                for (size_t off = 0; off < len && off < 1800; off += 280) {
+                    vcam_trace("%.*s", 280, c + off);
+                }
+            }
+        }
+    }
+}
+
 /// Wraps our pixel buffer in a sample buffer that inherits the original's timing
 /// (AVFoundation asserts on CMTime monotonicity), a format description matching
 /// our pixels, and the original's metadata attachments (see above) minus any
@@ -378,6 +427,7 @@ static CMSampleBufferRef vcam_wrap(CMSampleBufferRef original,
             CFMutableDictionaryRef dd = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(dstAtt, 0);
             if (sd && dd) CFDictionaryApplyFunction(sd, vcam_copy_sample_attachment, dd);
         }
+        if (vcam_dbg() & kVCamDbgTrace) vcam_trace_attachments(original);
     }
 
     return out;
